@@ -1,0 +1,261 @@
+// ============================================================
+// SCHEMA PRISMA — Distributeur de Recharges (Iwaco)
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ------------------------------------------------------------
+// ENUMS
+// ------------------------------------------------------------
+
+enum Role {
+  CLIENT
+  AGENT
+  ADMIN
+}
+
+enum Operator {
+  INWI
+  ORANGE
+  IAM
+}
+
+enum PeriodType {
+  DAILY
+  WEEKLY
+  MONTHLY
+}
+
+enum TokenEnvironment {
+  DEV
+  PROD
+}
+
+enum RechargeStatus {
+  SUCCESS
+  FAILED_CEILING     // plafond atteint
+  FAILED_STOCK        // stock insuffisant
+  FAILED_IP           // IP non autorisée
+  FAILED_AUTH         // token invalide
+  FAILED_OTHER
+}
+
+enum StockMovementType {
+  MANUAL
+  IMPORT
+}
+
+enum NotificationType {
+  CEILING_REACHED
+  LOW_STOCK
+  RECHARGE_REFUSED
+  AUTH_FAILURE
+  CONTRACT_EXPIRING
+}
+
+enum NotificationTarget {
+  CLIENT
+  AGENT
+  ADMIN
+}
+
+// ------------------------------------------------------------
+// UTILISATEURS (comptes internes : agent, admin + compte client pour login back-office)
+// ------------------------------------------------------------
+
+model User {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  passwordHash String
+  role         Role
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Si role = CLIENT, ce User est lié à un Client
+  client       Client?
+
+  stockMovements StockMovement[] // agent qui alimente le stock
+  auditLogs      AuditLog[]
+
+  @@index([email])
+  @@map("users")
+}
+
+// ------------------------------------------------------------
+// CLIENTS
+// ------------------------------------------------------------
+
+model Client {
+  id              String    @id @default(uuid())
+  userId          String    @unique
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  companyName     String
+  contractStart   DateTime
+  contractEnd     DateTime
+  isActive        Boolean   @default(true)
+
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  ips             ClientIp[]
+  tokens          ApiToken[]
+  ceilings        Ceiling[]
+  recharges       Recharge[]
+  notifications   Notification[]
+
+  @@index([contractEnd])
+  @@map("clients")
+}
+
+// Whitelist des IPs autorisées par client
+model ClientIp {
+  id        String   @id @default(uuid())
+  clientId  String
+  client    Client   @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  ipAddress String
+  createdAt DateTime @default(now())
+
+  @@unique([clientId, ipAddress])
+  @@map("client_ips")
+}
+
+// Tokens API (dev et prod) générés par client
+model ApiToken {
+  id          String            @id @default(uuid())
+  clientId    String
+  client      Client            @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  token       String            @unique
+  environment TokenEnvironment
+  isRevoked   Boolean           @default(false)
+  createdAt   DateTime          @default(now())
+  lastUsedAt  DateTime?
+
+  @@index([token])
+  @@map("api_tokens")
+}
+
+// Plafonds personnalisés par client / opérateur / période
+// Un plafond peut limiter un MONTANT cumulé, un NOMBRE de recharges, ou les deux
+// (le premier seuil atteint bloque la recharge suivante).
+model Ceiling {
+  id         String     @id @default(uuid())
+  clientId   String
+  client     Client     @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  operator   Operator
+  periodType PeriodType
+
+  maxAmount  Decimal?   @db.Decimal(12, 2) // montant cumulé max autorisé sur la période (ex: 500.00)
+  maxCount   Int?       // nombre max de recharges autorisées sur la période (ex: 50)
+
+  createdAt  DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
+
+  @@unique([clientId, operator, periodType])
+  @@map("ceilings")
+}
+
+// ------------------------------------------------------------
+// STOCK
+// ------------------------------------------------------------
+
+// Stock disponible par opérateur + dénomination (montant unitaire, ex: 5, 10, 20)
+model Stock {
+  id             String   @id @default(uuid())
+  operator       Operator
+  denomination   Decimal  @db.Decimal(10, 2) // 5, 10, 20...
+  quantity       Int      @default(0)        // nombre de recharges disponibles
+  lowStockThreshold Int   @default(10)
+  updatedAt      DateTime @updatedAt
+
+  movements      StockMovement[]
+
+  @@unique([operator, denomination])
+  @@map("stock")
+}
+
+// Historique des alimentations de stock
+model StockMovement {
+  id           String            @id @default(uuid())
+  stockId      String
+  stock        Stock             @relation(fields: [stockId], references: [id], onDelete: Cascade)
+  userId       String            // agent/admin qui a fait l'alimentation
+  user         User              @relation(fields: [userId], references: [id])
+  quantity     Int               // quantité ajoutée (peut être négatif si correction)
+  type         StockMovementType
+  createdAt    DateTime          @default(now())
+
+  @@index([stockId, createdAt])
+  @@map("stock_movements")
+}
+
+// ------------------------------------------------------------
+// RECHARGES (cœur métier — anti-collision géré au niveau applicatif via transaction)
+// ------------------------------------------------------------
+
+model Recharge {
+  id            String         @id @default(uuid())
+  clientId      String
+  client        Client         @relation(fields: [clientId], references: [id])
+  operator      Operator
+  amount        Decimal        @db.Decimal(10, 2)
+  phoneNumber   String
+  status        RechargeStatus
+  failureReason String?
+  requestIp     String
+  createdAt     DateTime       @default(now())
+
+  // Champ utilisé pour l'idempotence / anti-collision : référence unique
+  // fournie par le client OU générée serveur, avec contrainte unique
+  idempotencyKey String        @unique
+
+  @@index([clientId, createdAt])
+  @@index([clientId, operator, createdAt]) // requêtes de calcul de plafond
+  @@map("recharges")
+}
+
+// ------------------------------------------------------------
+// NOTIFICATIONS
+// ------------------------------------------------------------
+
+model Notification {
+  id        String              @id @default(uuid())
+  type      NotificationType
+  target    NotificationTarget
+  clientId  String?
+  client    Client?             @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  message   String
+  isRead    Boolean             @default(false)
+  metadata  Json?               // données additionnelles (montant, opérateur, etc.)
+  createdAt DateTime            @default(now())
+
+  @@index([target, isRead])
+  @@index([clientId])
+  @@map("notifications")
+}
+
+// ------------------------------------------------------------
+// AUDIT LOGS
+// ------------------------------------------------------------
+
+model AuditLog {
+  id        String   @id @default(uuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id])
+  action    String   // ex: "LOGIN_FAILED", "RECHARGE_CREATED", "CEILING_UPDATED"
+  details   Json?
+  ipAddress String?
+  createdAt DateTime @default(now())
+
+  @@index([action, createdAt])
+  @@index([userId])
+  @@map("audit_logs")
+}
