@@ -43,8 +43,11 @@ async function apiAuthMiddleware(request, reply) {
   }
 
   // 3. Vérification IP whitelist
-  const isIpAllowed = client.ips.some((ip) => ip.ipAddress === request.ip);
-
+function normalizeIp(ip) {
+  return ip?.startsWith('::ffff:') ? ip.slice(7) : ip;
+}
+const requestIp = normalizeIp(request.ip);
+const isIpAllowed = client.ips.some((ip) => normalizeIp(ip.ipAddress) === requestIp);
   if (!isIpAllowed) {
     await prisma.auditLog.create({
       data: {
@@ -64,7 +67,7 @@ async function apiAuthMiddleware(request, reply) {
 
   // On attache le client à la requête pour l'utiliser dans la route
   // Traçabilité complète : on journalise aussi les accès réussis
-  await prisma.auditLog.create({
+   prisma.auditLog.create({
     data: {
       action: 'API_ACCESS',
       details: { clientId: client.id, route: request.url, method: request.method },
@@ -72,8 +75,10 @@ async function apiAuthMiddleware(request, reply) {
     },
   });
 
-  // On attache le client à la requête pour l'utiliser dans la route
+  // On attache le client ET l'environnement du token (DEV/PROD) à la requête —
+  // c'est ce qui permet à la route de recharge de piocher dans le bon pool de codes.
   request.client = client;
+  request.tokenEnvironment = apiToken.environment;
 }
 
 module.exports = apiAuthMiddleware;

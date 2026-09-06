@@ -20,7 +20,10 @@ enum Role {
   AGENT
   ADMIN
 }
-
+enum ClientType {
+  INDIVIDUAL
+  BUSINESS
+}
 enum Operator {
   INWI
   ORANGE
@@ -99,6 +102,7 @@ model Client {
   user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   companyName     String
+  clientType ClientType @default(BUSINESS)
   contractStart   DateTime
   contractEnd     DateTime
   isActive        Boolean   @default(true)
@@ -167,33 +171,51 @@ model Ceiling {
 // STOCK
 // ------------------------------------------------------------
 
-// Stock disponible par opérateur + dénomination (montant unitaire, ex: 5, 10, 20)
-model Stock {
-  id             String   @id @default(uuid())
-  operator       Operator
-  denomination   Decimal  @db.Decimal(10, 2) // 5, 10, 20...
-  quantity       Int      @default(0)        // nombre de recharges disponibles
-  lowStockThreshold Int   @default(10)
-  updatedAt      DateTime @updatedAt
+// Codes de recharge individuels (vouchers) achetés en gros par Iwaco auprès
+// des opérateurs. Chaque code ne peut être utilisé qu'une seule fois — c'est
+// la véritable unité vendue à chaque recharge réussie.
+model VoucherCode {
+  id           String            @id @default(uuid())
+  operator     Operator
+  denomination Decimal           @db.Decimal(10, 2) // 5, 10, 20...
+  code         String            @unique             // le code réel à transmettre au client
+  environment  TokenEnvironment  @default(PROD)       // pool DEV (tests) ou PROD (vraies recharges) — jamais mélangés
+  isUsed       Boolean           @default(false)
+  usedAt       DateTime?
+  rechargeId   String?           @unique
+  recharge     Recharge?         @relation(fields: [rechargeId], references: [id])
+  createdAt    DateTime          @default(now())
 
-  movements      StockMovement[]
-
-  @@unique([operator, denomination])
-  @@map("stock")
+  @@index([operator, denomination, environment, isUsed])
+  @@map("voucher_codes")
 }
 
-// Historique des alimentations de stock
+// Seuil d'alerte "stock faible", par opérateur/dénomination — indépendant des
+// codes eux-mêmes puisqu'il n'y a plus de ligne "compteur" unique à porter cette info.
+model StockThreshold {
+  id                String   @id @default(uuid())
+  operator          Operator
+  denomination      Decimal  @db.Decimal(10, 2)
+  lowStockThreshold Int      @default(10)
+  updatedAt         DateTime @updatedAt
+
+  @@unique([operator, denomination])
+  @@map("stock_thresholds")
+}
+
+// Historique des imports de codes (lots ajoutés par un agent/admin)
 model StockMovement {
   id           String            @id @default(uuid())
-  stockId      String
-  stock        Stock             @relation(fields: [stockId], references: [id], onDelete: Cascade)
-  userId       String            // agent/admin qui a fait l'alimentation
+  operator     Operator
+  denomination Decimal           @db.Decimal(10, 2)
+  environment  TokenEnvironment  @default(PROD)
+  userId       String
   user         User              @relation(fields: [userId], references: [id])
-  quantity     Int               // quantité ajoutée (peut être négatif si correction)
+  quantity     Int               // nombre de codes importés dans ce lot
   type         StockMovementType
   createdAt    DateTime          @default(now())
 
-  @@index([stockId, createdAt])
+  @@index([operator, denomination, environment, createdAt])
   @@map("stock_movements")
 }
 
@@ -216,6 +238,13 @@ model Recharge {
   // Champ utilisé pour l'idempotence / anti-collision : référence unique
   // fournie par le client OU générée serveur, avec contrainte unique
   idempotencyKey String        @unique
+
+  // Détail brut requête/réponse — pour le modal de détail dans les logs admin
+  requestPayload  Json?
+  responsePayload Json?
+
+  // Le code voucher réellement débité pour cette recharge (uniquement si SUCCESS)
+  voucher       VoucherCode?
 
   @@index([clientId, createdAt])
   @@index([clientId, operator, createdAt]) // requêtes de calcul de plafond
@@ -240,6 +269,19 @@ model Notification {
   @@index([target, isRead])
   @@index([clientId])
   @@map("notifications")
+}
+
+// ------------------------------------------------------------
+// PARAMÈTRES GLOBAUX (page "Paramètres" admin)
+// ------------------------------------------------------------
+
+model AppSettings {
+  id                       String   @id @default("singleton")
+  rateLimitPerMinute       Int      @default(20)
+  contractExpiryNoticeDays Int      @default(7)
+  updatedAt                DateTime @updatedAt
+
+  @@map("app_settings")
 }
 
 // ------------------------------------------------------------

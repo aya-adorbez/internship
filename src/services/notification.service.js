@@ -35,3 +35,14 @@ async function getClientEmail(clientId) {
 }
 
 module.exports = { notify, getAdminEmails, getAgentEmails, getClientEmail };
+async function notifyGroup({ type, target, message, metadata, emails = [] }) {
+  const notification = await prisma.notification.create({
+    data: { type, target, message, metadata },
+  });
+  await Promise.all(
+    emails.map((to) => sendEmail({ to, subject: `[Iwaco] ${message}`, text: message }))
+  );
+  return notification;
+}
+
+module.exports = { notify, notifyGroup, getAdminEmails, getAgentEmails, getClientEmail };
